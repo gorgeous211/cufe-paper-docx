@@ -1,0 +1,21 @@
+# Python & Node environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+node_modules/
+
+# Temporary build & test artifacts
+paper/_smoke_test.docx
+paper/final_paper.docx
+outputs/figures/_smoke_test.png
+*.log
+*.tmp
+~$*.doc
+~$*.docx
+
+# OS & tool artifacts
+.DS_Store
+Thumbs.db
+.licenses/
