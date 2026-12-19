@@ -4,6 +4,9 @@
  * 用法:
  *   node src/build_docx.mjs --smoke-test
  *   node src/build_docx.mjs --input paper/draft.md --output paper/final_paper.docx
+ *   可选参数:
+ *     --with-cover   附加封面页（默认不生成封面页）
+ *     --no-toc       不生成目录页（默认在英文摘要后生成目录页）
  */
 
 import fs from "fs";
@@ -14,13 +17,19 @@ import {
   AlignmentType,
   BorderStyle,
   Document,
+  Footer,
+  HeadingLevel,
   ImageRun,
   LineRuleType,
+  NumberFormat,
   Packer,
+  PageBreak,
+  PageNumber,
   Paragraph,
   ShadingType,
   Table,
   TableCell,
+  TableOfContents,
   TableRow,
   TabStopType,
   TextRun,
@@ -67,62 +76,92 @@ function readPngDimensions(buffer) {
   if (buffer.length < 24 || buffer.toString("ascii", 1, 4) !== "PNG") {
     throw new Error("仅支持 PNG 格式图像文件");
   }
-  return {
-    width: buffer.readUInt32BE(16),
-    height: buffer.readUInt32BE(20),
-  };
+  const width = buffer.readUInt32BE(16);
+  const height = buffer.readUInt32BE(20);
+  let dpiX = 300;
+  let dpiY = 300;
+
+  // Scan PNG chunks for pHYs (pixels per unit, unit === 1 means meter)
+  let offset = 8;
+  while (offset + 12 <= buffer.length) {
+    const chunkLen = buffer.readUInt32BE(offset);
+    const chunkType = buffer.toString("ascii", offset + 4, offset + 8);
+    if (chunkType === "pHYs" && chunkLen === 9 && offset + 17 <= buffer.length) {
+      const ppuX = buffer.readUInt32BE(offset + 8);
+      const ppuY = buffer.readUInt32BE(offset + 12);
+      const unit = buffer.readUInt8(offset + 16);
+      if (unit === 1 && ppuX > 0 && ppuY > 0) {
+        dpiX = ppuX * 0.0254;
+        dpiY = ppuY * 0.0254;
+      }
+      break;
+    }
+    if (chunkType === "IEND") break;
+    offset += 12 + chunkLen;
+  }
+
+  return { width, height, dpiX, dpiY };
 }
 
 function parseInlineRuns(text, baseStyle) {
   const runs = [];
-  const tokenRegex = /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*)/g;
-  let lastIdx = 0;
-  let match;
-  while ((match = tokenRegex.exec(text)) !== null) {
-    if (match.index > lastIdx) {
+  const mathSplitRegex = /(\$[^$\n]+\$)/g;
+  const segments = text.split(mathSplitRegex);
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (seg.startsWith("$") && seg.endsWith("$") && seg.length > 2) {
+      runs.push(...parseLatexEquationRuns(seg.slice(1, -1), baseStyle));
+      continue;
+    }
+    const tokenRegex = /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+    let lastIdx = 0;
+    let match;
+    while ((match = tokenRegex.exec(seg)) !== null) {
+      if (match.index > lastIdx) {
+        runs.push(
+          new TextRun({
+            text: seg.slice(lastIdx, match.index),
+            ...baseStyle,
+          })
+        );
+      }
+      const token = match[0];
+      if (token.startsWith("***")) {
+        runs.push(
+          new TextRun({
+            text: token.slice(3, -3),
+            ...baseStyle,
+            bold: true,
+            italics: true,
+          })
+        );
+      } else if (token.startsWith("**")) {
+        runs.push(
+          new TextRun({
+            text: token.slice(2, -2),
+            ...baseStyle,
+            bold: true,
+          })
+        );
+      } else {
+        runs.push(
+          new TextRun({
+            text: token.slice(1, -1),
+            ...baseStyle,
+            italics: true,
+          })
+        );
+      }
+      lastIdx = tokenRegex.lastIndex;
+    }
+    if (lastIdx < seg.length) {
       runs.push(
         new TextRun({
-          text: text.slice(lastIdx, match.index),
+          text: seg.slice(lastIdx),
           ...baseStyle,
         })
       );
     }
-    const token = match[0];
-    if (token.startsWith("***")) {
-      runs.push(
-        new TextRun({
-          text: token.slice(3, -3),
-          ...baseStyle,
-          bold: true,
-          italics: true,
-        })
-      );
-    } else if (token.startsWith("**")) {
-      runs.push(
-        new TextRun({
-          text: token.slice(2, -2),
-          ...baseStyle,
-          bold: true,
-        })
-      );
-    } else {
-      runs.push(
-        new TextRun({
-          text: token.slice(1, -1),
-          ...baseStyle,
-          italics: true,
-        })
-      );
-    }
-    lastIdx = tokenRegex.lastIndex;
-  }
-  if (lastIdx < text.length) {
-    runs.push(
-      new TextRun({
-        text: text.slice(lastIdx),
-        ...baseStyle,
-      })
-    );
   }
   return runs.length > 0 ? runs : [new TextRun({ text: "", ...baseStyle })];
 }
@@ -303,6 +342,124 @@ function makeBodyParagraph(text, options = {}) {
   });
 }
 
+const GREEK_LATEX_MAP = {
+  "\\alpha": "α",
+  "\\beta": "β",
+  "\\gamma": "γ",
+  "\\delta": "δ",
+  "\\varepsilon": "ε",
+  "\\epsilon": "ε",
+  "\\theta": "θ",
+  "\\varphi": "φ",
+  "\\phi": "φ",
+  "\\mu": "μ",
+  "\\lambda": "λ",
+  "\\Lambda": "Λ",
+  "\\chi": "χ",
+  "\\rho": "ρ",
+  "\\sigma": "σ",
+  "\\Sigma": "Σ",
+};
+
+function replaceLatexMacros(str) {
+  let out = str
+    .replace(/\\left\s*([\[({|])/g, "$1")
+    .replace(/\\right\s*([\])}|])/g, "$1")
+    .replace(/\\ln\b/g, "ln")
+    .replace(/\\times\b/g, "×")
+    .replace(/\\cdot\b/g, "·")
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, "$1 / ($2)")
+    .replace(/\s-\s/g, " − ");
+  for (const [macro, ch] of Object.entries(GREEK_LATEX_MAP)) {
+    out = out.replace(new RegExp(macro.replace("\\", "\\\\") + "(?![A-Za-z])", "g"), ch);
+  }
+  return out;
+}
+
+function parseLatexEquationRuns(formulaText, baseStyle) {
+  if (!/[\\_{}^]/.test(formulaText)) {
+    return parseInlineRuns(formulaText, baseStyle);
+  }
+  const s = replaceLatexMacros(formulaText);
+  const runs = [];
+  let i = 0;
+
+  const readGroup = () => {
+    if (s[i] !== "{") {
+      const ch = s[i] || "";
+      i++;
+      return ch;
+    }
+    i++; // skip '{'
+    let depth = 1;
+    let buf = "";
+    while (i < s.length && depth > 0) {
+      if (s[i] === "{") depth++;
+      else if (s[i] === "}") {
+        depth--;
+        if (depth === 0) {
+          i++;
+          break;
+        }
+      }
+      buf += s[i];
+      i++;
+    }
+    return buf;
+  };
+
+  while (i < s.length) {
+    if (s.startsWith("\\boldsymbol", i)) {
+      i += 11;
+      const inner = readGroup().trim();
+      runs.push(new TextRun({ text: inner, ...baseStyle, bold: true, italics: true }));
+    } else if (s.startsWith("\\mathbf", i)) {
+      i += 7;
+      const inner = readGroup().trim();
+      runs.push(new TextRun({ text: inner, ...baseStyle, bold: true, italics: false }));
+    } else if (s.startsWith("\\mathit", i)) {
+      i += 7;
+      const inner = readGroup().trim();
+      runs.push(new TextRun({ text: inner, ...baseStyle, italics: true }));
+    } else if (s.startsWith("\\text", i) || s.startsWith("\\mathsf", i)) {
+      i += s.startsWith("\\mathsf", i) ? 7 : 5;
+      const inner = readGroup();
+      runs.push(new TextRun({ text: inner, ...baseStyle, italics: false }));
+    } else if (s[i] === "_" || s[i] === "^") {
+      const isSub = s[i] === "_";
+      i++;
+      let inner = readGroup().trim();
+      let isUpright = false;
+      if (inner.startsWith("\\text") || inner.startsWith("\\mathsf")) {
+        inner = inner.replace(/^\\(?:text|mathsf)\{([^{}]+)\}$/, "$1");
+        isUpright = true;
+      }
+      const hasLetters = /[A-Za-zα-ωΑ-Ω]/.test(inner);
+      runs.push(
+        new TextRun({
+          text: inner,
+          ...baseStyle,
+          subScript: isSub,
+          superScript: !isSub,
+          italics: !isUpright && hasLetters,
+        })
+      );
+    } else if (s[i] === "l" && s[i + 1] === "n" && (i + 2 >= s.length || !/[A-Za-z]/.test(s[i + 2]))) {
+      runs.push(new TextRun({ text: "ln", ...baseStyle, italics: false }));
+      i += 2;
+    } else if (/[A-Za-zα-ω]/.test(s[i])) {
+      runs.push(new TextRun({ text: s[i], ...baseStyle, italics: true }));
+      i++;
+    } else {
+      let j = i + 1;
+      while (j < s.length && !/[\\_{}^A-Za-zα-ω]/.test(s[j])) j++;
+      runs.push(new TextRun({ text: s.slice(i, j), ...baseStyle, italics: false }));
+      i = j;
+    }
+  }
+  return runs.length > 0 ? runs : [new TextRun({ text: "", ...baseStyle })];
+}
+
 function makeEquationBlock(formulaText, eqNumber) {
   const colWidths = [900, BODY_CONTENT_WIDTH_DXA - 1800, 900]; // 900 + 6512 + 900 = 8312
   const noBorder = {
@@ -335,7 +492,7 @@ function makeEquationBlock(formulaText, eqNumber) {
               new Paragraph({
                 alignment: AlignmentType.CENTER,
                 spacing: { before: 80, after: 80, line: 360, lineRule: LineRuleType.EXACT },
-                children: parseInlineRuns(formulaText, {
+                children: parseLatexEquationRuns(formulaText, {
                   font: makeFont("宋体", "Times New Roman"),
                   size: SZ.WU_HAO,
                   color: "000000",
@@ -378,10 +535,11 @@ function makeThreeLineTable({ tableLabel, title, unit, headers, rows, note }) {
       : baseColW
   );
 
-  // 表标题行：表序左空两格，表题居中，单位右上角右空两格（无“单位”二字）
+  // 表标题行：表序左空两格（段落缩进，不插入全角空格字符），表题居中，单位右上角右空两格（无“单位”二字）
   const captionFont = makeFont("黑体", "Times New Roman");
   elements.push(
     new Paragraph({
+      indent: { left: 360 },
       tabStops: [
         { type: TabStopType.CENTER, position: Math.round(BODY_CONTENT_WIDTH_DXA / 2) },
         { type: TabStopType.RIGHT, position: BODY_CONTENT_WIDTH_DXA - 360 },
@@ -389,7 +547,7 @@ function makeThreeLineTable({ tableLabel, title, unit, headers, rows, note }) {
       spacing: { before: 160, after: 60, line: 280, lineRule: LineRuleType.EXACT },
       keepNext: true,
       children: [
-        new TextRun({ text: `　　${tableLabel}`, font: captionFont, size: SZ.XIAO_WU, bold: true }),
+        new TextRun({ text: tableLabel, font: captionFont, size: SZ.XIAO_WU, bold: true }),
         new TextRun({ text: `\t${title}`, font: captionFont, size: SZ.XIAO_WU, bold: true }),
         new TextRun({ text: unit ? `\t${unit}` : "", font: captionFont, size: SZ.XIAO_WU }),
       ],
@@ -498,14 +656,17 @@ function makeThreeLineTable({ tableLabel, title, unit, headers, rows, note }) {
   return elements;
 }
 
-function makeFigureBlock(imgRelPath, captionText, widthCm = 12.0) {
+function makeFigureBlock(imgRelPath, captionText, maxWidthCm = 14.0) {
   const fullPath = path.isAbsolute(imgRelPath)
     ? imgRelPath
     : path.join(ROOT_DIR, imgRelPath);
   const buf = fs.readFileSync(fullPath);
-  const { width: pxW, height: pxH } = readPngDimensions(buf);
-  const targetWidthPx = Math.round((widthCm / 2.54) * 96);
-  const targetHeightPx = Math.round((pxH / pxW) * targetWidthPx);
+  const { width: pxW, height: pxH, dpiX, dpiY } = readPngDimensions(buf);
+  const naturalWidthCm = (pxW / dpiX) * 2.54;
+  const naturalHeightCm = (pxH / dpiY) * 2.54;
+  const scale = naturalWidthCm > maxWidthCm ? maxWidthCm / naturalWidthCm : 1.0;
+  const targetWidthPx = Math.round(((naturalWidthCm * scale) / 2.54) * 96);
+  const targetHeightPx = Math.round(((naturalHeightCm * scale) / 2.54) * 96);
 
   const elements = [
     new Paragraph({
@@ -540,14 +701,16 @@ function makeFigureBlock(imgRelPath, captionText, widthCm = 12.0) {
   return elements;
 }
 
-function makeReferenceParagraph(refLine) {
-  const isEnglish = /^[A-Za-z\[]/.test(refLine.replace(/^\[\d+\]\s*/, ""));
+function makeReferenceParagraph(refLine, refIndex) {
+  const stripped = refLine.replace(/^(?:\[\d+\]|\d+[.．、])\s*/, "").trim();
+  const numberedLine = refIndex ? `[${refIndex}] ${stripped}` : refLine;
+  const isEnglish = /^[A-Za-z]/.test(stripped);
   return new Paragraph({
     indent: { left: 300, hanging: 300 },
     spacing: { before: 30, after: 30, line: 260, lineRule: LineRuleType.EXACT },
     children: [
       new TextRun({
-        text: refLine,
+        text: numberedLine,
         font: isEnglish ? makeFont("Times New Roman", "Times New Roman") : makeFont("仿宋", "Times New Roman"),
         size: SZ.LIU_HAO,
         color: "000000",
@@ -556,119 +719,180 @@ function makeReferenceParagraph(refLine) {
   });
 }
 
-function buildSmokeBodyChildren() {
-  const children = [];
+function makeTitleParagraph(text, isEnglish = false) {
+  return new Paragraph({
+    alignment: AlignmentType.CENTER,
+    spacing: { before: 120, after: 120, line: 240, lineRule: LineRuleType.AUTO },
+    children: [
+      new TextRun({
+        text,
+        font: isEnglish
+          ? makeFont("Times New Roman", "Times New Roman")
+          : makeFont("宋体", "Times New Roman"),
+        size: SZ.ER_HAO,
+        bold: true,
+        color: "000000",
+      }),
+    ],
+  });
+}
 
-  // 中文题名（二号宋体居中，副标题破折号）
-  children.push(
+function makeHeading1Paragraph(text, options = {}) {
+  return new Paragraph({
+    heading: HeadingLevel.HEADING_1,
+    alignment: AlignmentType.CENTER,
+    spacing: { before: 200, after: 120, line: 360, lineRule: LineRuleType.EXACT },
+    keepNext: true,
+    pageBreakBefore: Boolean(options.pageBreakBefore),
+    children: [
+      new TextRun({
+        text,
+        font: makeFont("仿宋", "Times New Roman"),
+        size: SZ.SI_HAO,
+        bold: false,
+        color: "000000",
+      }),
+    ],
+  });
+}
+
+function makeHeading2Paragraph(text) {
+  return new Paragraph({
+    heading: HeadingLevel.HEADING_2,
+    indent: { firstLine: 480 },
+    spacing: { before: 120, after: 60, line: 360, lineRule: LineRuleType.EXACT },
+    keepNext: true,
+    children: [
+      new TextRun({
+        text,
+        font: makeFont("黑体", "Times New Roman"),
+        size: SZ.XIAO_SI,
+        bold: false,
+        color: "000000",
+      }),
+    ],
+  });
+}
+
+function buildTocChildren() {
+  return [
     new Paragraph({
       alignment: AlignmentType.CENTER,
-      spacing: { before: 120, after: 120, line: 520, lineRule: LineRuleType.AUTO },
+      spacing: { before: 120, after: 240, line: 360, lineRule: LineRuleType.EXACT },
+      keepNext: true,
       children: [
         new TextRun({
-          text: "《统计研究》体例课程论文自动化排版测试样张——通用模板示例",
-          font: makeFont("宋体", "Times New Roman"),
-          size: SZ.ER_HAO,
+          text: "目    录",
+          font: makeFont("仿宋", "Times New Roman"),
+          size: SZ.SAN_HAO,
           bold: true,
+          color: "000000",
         }),
       ],
-    })
+    }),
+    new TableOfContents("目录", {
+      hyperlink: true,
+      headingStyleRange: "1-2",
+    }),
+  ];
+}
+
+function buildBodyFooter() {
+  return {
+    default: new Footer({
+      children: [
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          children: [
+            new TextRun({
+              children: [PageNumber.CURRENT],
+              font: makeFont("宋体", "Times New Roman"),
+              size: SZ.XIAO_WU,
+              color: "000000",
+            }),
+          ],
+        }),
+      ],
+    }),
+  };
+}
+
+function buildSmokeBodyChildren(includeToc = true) {
+  const frontChildren = [];
+  const bodyChildren = [];
+
+  // 中文题名（二号宋体居中，单倍行距，副标题破折号）
+  frontChildren.push(
+    makeTitleParagraph("《统计研究》体例课程论文自动化排版测试样张——通用模板示例", false)
   );
 
   // 中文内容提要（300~500字，五号仿宋，严禁 ①②③）
-  children.push(
+  frontChildren.push(
     makeBodyParagraph(
-      "**内容提要：**本文用于验证《统计研究》课程论文通用工程模板的自动排版与样式一致性。在模板设计中，围绕实证研究的标准化流程，整合了样本清洗、统计建模、规范制图、自动质检与文档编译五个核心环节。测试结果显示，本编译脚本能够准确还原二号宋体中文题名、五号仿宋内容提要与关键词、四号仿宋居中一级标题、小四号黑体二级标题、右对齐编号公式、三线表题与右上角计量单位以及中前英后六号参考文献格式。基于上述工程配置，作者可将全部精力聚焦于数据实证与学术分析，由自动化工具链保障版式与数据引用零差错。受限于单次样张规模，实际正文中的复杂矩阵推导与多组实证表格将在正式撰写阶段结合真实计算结果进一步展开。",
-      { font: makeFont("仿宋", "Times New Roman"), indentFirstLine: 420, after: 60 }
+      "**内容提要：**本文用于验证《统计研究》课程论文通用工程模板的自动排版与样式一致性。在模板设计中，围绕实证研究的标准化流程，整合了样本清洗、统计建模、规范制图、自动质检与文档编译五个核心环节。测试结果显示，本编译脚本能够准确还原二号宋体单倍行距中文题名、五号仿宋内容提要与关键词、四号仿宋居中一级标题、小四号黑体二级标题、右对齐编号公式、三线表题与右上角计量单位以及独立成页并带编号的参考文献格式。基于上述工程配置，作者可将全部精力聚焦于数据实证与学术分析，由自动化工具链保障版式与数据引用零差错。受限于单次样张规模，实际正文中的复杂矩阵推导与多组实证表格将在正式撰写阶段结合真实计算结果进一步展开。",
+      { font: makeFont("仿宋", "Times New Roman"), indentFirstLine: 420 }
     )
   );
-  children.push(
+  frontChildren.push(
     makeBodyParagraph("**关键词：**课程论文模板；自动化排版；三线表；实证规范", {
       font: makeFont("仿宋", "Times New Roman"),
       indentFirstLine: 420,
-      after: 180,
     })
   );
 
-  // 英文题名（二号 Times New Roman 居中，副标题冒号后首字母大写）
-  children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { before: 120, after: 120, line: 520, lineRule: LineRuleType.AUTO },
-      children: [
-        new TextRun({
-          text: "Automated Typesetting Test Sample for Course Papers: A Reusable Workflow Template",
-          font: makeFont("Times New Roman", "Times New Roman"),
-          size: SZ.ER_HAO,
-          bold: true,
-        }),
-      ],
-    })
+  // 中文摘要单独一页
+  frontChildren.push(new Paragraph({ children: [new PageBreak()] }));
+
+  // 英文题名（二号 Times New Roman 居中，单倍行距，副标题冒号后首字母大写）
+  frontChildren.push(
+    makeTitleParagraph(
+      "Automated Typesetting Test Sample for Course Papers: A Reusable Workflow Template",
+      true
+    )
   );
 
   // 英文摘要（五号 Times New Roman，无 JEL 分类号）
-  children.push(
+  frontChildren.push(
     makeBodyParagraph(
-      "**Abstract:** This document serves as a smoke-test sample for the reusable course paper workflow template following the formatting guidelines of Statistical Research. It verifies cover page rendering, bilingual titles and abstracts, multi-level headings, numbered equations, three-line tables, and bibliography formatting.",
-      { font: makeFont("Times New Roman", "Times New Roman"), indentFirstLine: 420, after: 60 }
+      "**Abstract:** This document serves as a smoke-test sample for the reusable course paper workflow template following the formatting guidelines of Statistical Research. It verifies bilingual titles and abstracts on separate pages, table of contents, multi-level headings, numbered equations, three-line tables, and numbered bibliography formatting.",
+      { font: makeFont("Times New Roman", "Times New Roman"), indentFirstLine: 420 }
     )
   );
-  children.push(
+  frontChildren.push(
     makeBodyParagraph(
       "**Key words:** Course Paper Template; Automated Typesetting; Three-Line Table; Empirical Workflow",
-      { font: makeFont("Times New Roman", "Times New Roman"), indentFirstLine: 420, after: 240 }
+      { font: makeFont("Times New Roman", "Times New Roman"), indentFirstLine: 420 }
     )
   );
 
+  if (includeToc) {
+    frontChildren.push(new Paragraph({ children: [new PageBreak()] }));
+    frontChildren.push(...buildTocChildren());
+  }
+
   // 一级标题（四号仿宋居中）
-  children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { before: 200, after: 120, line: 360, lineRule: LineRuleType.EXACT },
-      keepNext: true,
-      children: [
-        new TextRun({
-          text: "一、引言与版式测试说明",
-          font: makeFont("仿宋", "Times New Roman"),
-          size: SZ.SI_HAO,
-        }),
-      ],
-    })
-  );
+  bodyChildren.push(makeHeading1Paragraph("一、引言与版式测试说明"));
 
   // 二级标题（小四黑体前空两格独占一行）
-  children.push(
-    new Paragraph({
-      indent: { firstLine: 480 },
-      spacing: { before: 120, after: 60, line: 360, lineRule: LineRuleType.EXACT },
-      keepNext: true,
-      children: [
-        new TextRun({
-          text: "（一）核心元素渲染验证",
-          font: makeFont("黑体", "Times New Roman"),
-          size: SZ.XIAO_SI,
-        }),
-      ],
-    })
-  );
+  bodyChildren.push(makeHeading2Paragraph("（一）核心元素渲染验证"));
 
   // 三级标题（五号宋体前空两格后加句号）
-  children.push(
+  bodyChildren.push(
     makeBodyParagraph("1. 公式与三线表测试。", { indentFirstLine: 420, keepNext: true })
   );
 
   // 四级标题（五号宋体与正文连排）
-  children.push(
+  bodyChildren.push(
     makeBodyParagraph(
       "（1）示例表达式与数据表。依据马彪等（2021）与Zhang等（2008）的实证规范，设观测样本的标准化矩阵为 ***Z***，样本均值向量如式（1）所示："
     )
   );
 
   // 公式块（右对齐编号）
-  children.push(makeEquationBlock("***μ*** = (1 / *n*) ***Z***ᵀ **1**", 1));
+  bodyChildren.push(makeEquationBlock("***μ*** = (1 / *n*) ***Z***ᵀ **1**", 1));
 
   // 其中顶格
-  children.push(
+  bodyChildren.push(
     makeBodyParagraph("其中，***μ*** 为样本均值向量，*n* 为有效样本量，***Z*** 为标准化后的数据矩阵。", {
       indentFirstLine: 0,
       before: 40,
@@ -677,7 +901,7 @@ function buildSmokeBodyChildren() {
   );
 
   // 示例三线表
-  children.push(
+  bodyChildren.push(
     ...makeThreeLineTable({
       tableLabel: "表1",
       title: "2020—2024年模板测试示例数据汇总（冒烟测试）",
@@ -695,32 +919,25 @@ function buildSmokeBodyChildren() {
   // 示例插图
   const smokeImg = path.join(ROOT_DIR, "outputs", "figures", "_smoke_test.png");
   if (fs.existsSync(smokeImg)) {
-    children.push(...makeFigureBlock(smokeImg, "图1  《统计研究》绘图规范冒烟测试示例图", 12.0));
+    bodyChildren.push(...makeFigureBlock(smokeImg, "图1  《统计研究》绘图规范冒烟测试示例图"));
   }
 
-  // 参考文献（中前英后，六号仿宋/TNR）
-  children.push(
-    new Paragraph({
-      alignment: AlignmentType.CENTER,
-      spacing: { before: 200, after: 100, line: 360, lineRule: LineRuleType.EXACT },
-      keepNext: true,
-      children: [
-        new TextRun({
-          text: "参考文献",
-          font: makeFont("仿宋", "Times New Roman"),
-          size: SZ.SI_HAO,
-        }),
-      ],
-    })
+  // 参考文献（单独一页，带 [1] 编号，中前英后，六号仿宋/TNR）
+  bodyChildren.push(makeHeading1Paragraph("参考文献", { pageBreakBefore: true }));
+  bodyChildren.push(
+    makeReferenceParagraph(
+      "[1] 马彪，彭超，薛岩，等．农产品电商会影响我国家庭农场的收入吗?[J]．统计研究，2021，38(9):101-113．",
+      1
+    )
   );
-  children.push(
-    makeReferenceParagraph("马彪，彭超，薛岩，等．农产品电商会影响我国家庭农场的收入吗?[J]．统计研究，2021，38(9):101-113．")
-  );
-  children.push(
-    makeReferenceParagraph("Zhang J, Han J, Liu P W, et al. Trends in the Gender Earnings Differential in Urban China, 1988—2004[J]. ILR Review, 2008, 61(2):224-243.")
+  bodyChildren.push(
+    makeReferenceParagraph(
+      "[2] Zhang J, Han J, Liu P W, et al. Trends in the Gender Earnings Differential in Urban China, 1988—2004[J]. ILR Review, 2008, 61(2):224-243.",
+      2
+    )
   );
 
-  return children;
+  return { frontChildren, bodyChildren };
 }
 
 function parseTableCaptionLine(line) {
@@ -734,13 +951,18 @@ function parseTableCaptionLine(line) {
   };
 }
 
-function compileMarkdownDraft(draftPath) {
+function compileMarkdownDraft(draftPath, includeToc = true) {
   const raw = fs.readFileSync(draftPath, "utf-8");
   const lines = raw.split(/\r?\n/);
-  const children = [];
+  const frontChildren = [];
+  const bodyChildren = [];
+  let inFrontMatter = true;
   let inRefSection = false;
   let eqCounter = 0;
+  let refCounter = 0;
   let pendingTableMeta = null;
+
+  const targetChildren = () => (inFrontMatter ? frontChildren : bodyChildren);
 
   let i = 0;
   while (i < lines.length) {
@@ -771,7 +993,7 @@ function compileMarkdownDraft(draftPath) {
     // Markdown 图片: ![caption](path)
     const imgMatch = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (imgMatch) {
-      children.push(...makeFigureBlock(imgMatch[2].trim(), imgMatch[1].trim(), 12.0));
+      targetChildren().push(...makeFigureBlock(imgMatch[2].trim(), imgMatch[1].trim()));
       i++;
       continue;
     }
@@ -783,92 +1005,48 @@ function compileMarkdownDraft(draftPath) {
       const tagMatch = eqBody.match(/\\tag\{(\d+)\}/);
       const eqNo = tagMatch ? tagMatch[1] : String(eqCounter);
       eqBody = eqBody.replace(/\\tag\{\d+\}/, "").trim();
-      children.push(makeEquationBlock(eqBody, eqNo));
+      targetChildren().push(makeEquationBlock(eqBody, eqNo));
       i++;
       continue;
     }
 
     // 标题解析
     if (line.startsWith("# ")) {
-      children.push(
-        new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 120, after: 120, line: 520, lineRule: LineRuleType.AUTO },
-          children: [
-            new TextRun({
-              text: line.slice(2).trim(),
-              font: makeFont("宋体", "Times New Roman"),
-              size: SZ.ER_HAO,
-              bold: true,
-            }),
-          ],
-        })
-      );
+      frontChildren.push(makeTitleParagraph(line.slice(2).trim(), false));
       i++;
       continue;
     }
 
     if (line.startsWith("## ")) {
       const heading = line.slice(3).trim();
-      if (heading === "参考文献") {
-        inRefSection = true;
-      }
       if (/^[A-Za-z0-9]/.test(heading)) {
-        children.push(
-          new Paragraph({
-            alignment: AlignmentType.CENTER,
-            spacing: { before: 120, after: 120, line: 520, lineRule: LineRuleType.AUTO },
-            children: [
-              new TextRun({
-                text: heading,
-                font: makeFont("Times New Roman", "Times New Roman"),
-                size: SZ.ER_HAO,
-                bold: true,
-              }),
-            ],
-          })
-        );
+        // 英文题名前先分页，保证中文摘要单独一页
+        if (frontChildren.length > 0) {
+          frontChildren.push(new Paragraph({ children: [new PageBreak()] }));
+        }
+        frontChildren.push(makeTitleParagraph(heading, true));
       } else {
-        children.push(
-          new Paragraph({
-            alignment: AlignmentType.CENTER,
-            spacing: { before: 200, after: 120, line: 360, lineRule: LineRuleType.EXACT },
-            keepNext: true,
-            children: [
-              new TextRun({
-                text: heading,
-                font: makeFont("仿宋", "Times New Roman"),
-                size: SZ.SI_HAO,
-              }),
-            ],
-          })
-        );
+        inFrontMatter = false;
+        const isRefs = heading === "参考文献";
+        if (isRefs) {
+          inRefSection = true;
+        }
+        bodyChildren.push(makeHeading1Paragraph(heading, { pageBreakBefore: isRefs }));
       }
       i++;
       continue;
     }
 
     if (line.startsWith("### ")) {
-      children.push(
-        new Paragraph({
-          indent: { firstLine: 480 },
-          spacing: { before: 120, after: 60, line: 360, lineRule: LineRuleType.EXACT },
-          keepNext: true,
-          children: [
-            new TextRun({
-              text: line.slice(4).trim(),
-              font: makeFont("黑体", "Times New Roman"),
-              size: SZ.XIAO_SI,
-            }),
-          ],
-        })
-      );
+      inFrontMatter = false;
+      bodyChildren.push(makeHeading2Paragraph(line.slice(4).trim()));
       i++;
       continue;
     }
 
     if (line.startsWith("#### ")) {
-      children.push(makeBodyParagraph(line.slice(5).trim(), { indentFirstLine: 420, keepNext: true }));
+      inFrontMatter = false;
+      bodyChildren.push(makeBodyParagraph(line.slice(5).trim(), { indentFirstLine: 420, keepNext: true }));
       i++;
       continue;
     }
@@ -889,7 +1067,7 @@ function compileMarkdownDraft(draftPath) {
       }
       const tableMeta = pendingTableMeta || { tableLabel: "表", title: "", unit: "" };
       pendingTableMeta = null;
-      children.push(
+      targetChildren().push(
         ...makeThreeLineTable({
           tableLabel: tableMeta.tableLabel,
           title: tableMeta.title,
@@ -903,19 +1081,20 @@ function compileMarkdownDraft(draftPath) {
     }
 
     if (inRefSection) {
-      children.push(makeReferenceParagraph(line));
+      refCounter++;
+      bodyChildren.push(makeReferenceParagraph(line, refCounter));
       i++;
       continue;
     }
 
     if (line.startsWith("其中，")) {
-      children.push(makeBodyParagraph(line, { indentFirstLine: 0 }));
+      targetChildren().push(makeBodyParagraph(line, { indentFirstLine: 0 }));
       i++;
       continue;
     }
 
     if (/^(?:\*\*)?(?:内容提要|关键词)/.test(line)) {
-      children.push(
+      frontChildren.push(
         makeBodyParagraph(line, { font: makeFont("仿宋", "Times New Roman"), indentFirstLine: 420 })
       );
       i++;
@@ -923,23 +1102,31 @@ function compileMarkdownDraft(draftPath) {
     }
 
     if (/^(?:\*\*)?(?:Abstract|Key words)/.test(line)) {
-      children.push(
+      frontChildren.push(
         makeBodyParagraph(line, { font: makeFont("Times New Roman", "Times New Roman"), indentFirstLine: 420 })
       );
       i++;
       continue;
     }
 
-    children.push(makeBodyParagraph(line));
+    targetChildren().push(makeBodyParagraph(line));
     i++;
   }
 
-  return children;
+  if (includeToc && frontChildren.length > 0) {
+    // 英文摘要后分页接目录页；目录页所在节结束后将通过下一节自动分节换页进入正文
+    frontChildren.push(new Paragraph({ children: [new PageBreak()] }));
+    frontChildren.push(...buildTocChildren());
+  }
+
+  return { frontChildren, bodyChildren };
 }
 
 async function main() {
   const args = process.argv.slice(2);
   const isSmokeTest = args.includes("--smoke-test");
+  const withCover = args.includes("--with-cover");
+  const includeToc = !args.includes("--no-toc");
 
   const getArgVal = (flag, fallback) => {
     const idx = args.indexOf(flag);
@@ -952,33 +1139,123 @@ async function main() {
     ? path.join(ROOT_DIR, "paper", "_smoke_test.docx")
     : getArgVal("--output", path.join(ROOT_DIR, "paper", "final_paper.docx"));
 
-  const coverInfo = yaml.load(fs.readFileSync(coverYamlPath, "utf-8")) || {};
-  const coverChildren = buildCoverChildren(coverInfo, DEFAULT_LOGO_PATH);
-  const bodyChildren = isSmokeTest
-    ? buildSmokeBodyChildren()
-    : compileMarkdownDraft(inputPath);
+  const { frontChildren, bodyChildren } = isSmokeTest
+    ? buildSmokeBodyChildren(includeToc)
+    : compileMarkdownDraft(inputPath, includeToc);
+
+  const sections = [];
+
+  if (withCover) {
+    const coverInfo = yaml.load(fs.readFileSync(coverYamlPath, "utf-8")) || {};
+    const coverChildren = buildCoverChildren(coverInfo, DEFAULT_LOGO_PATH);
+    sections.push({
+      properties: {
+        page: {
+          size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
+          margin: COVER_MARGIN,
+        },
+      },
+      children: coverChildren,
+    });
+  }
+
+  if (frontChildren.length > 0) {
+    sections.push({
+      properties: {
+        page: {
+          size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
+          margin: BODY_MARGIN,
+        },
+      },
+      children: frontChildren,
+    });
+  }
+
+  sections.push({
+    properties: {
+      page: {
+        size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
+        margin: BODY_MARGIN,
+        pageNumbers: {
+          start: 1,
+          formatType: NumberFormat.DECIMAL,
+        },
+      },
+    },
+    footers: buildBodyFooter(),
+    children: bodyChildren,
+  });
 
   const doc = new Document({
-    sections: [
-      {
-        properties: {
-          page: {
-            size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
-            margin: COVER_MARGIN,
+    features: {
+      updateFields: true,
+    },
+    styles: {
+      default: {
+        heading1: {
+          run: {
+            font: makeFont("仿宋", "Times New Roman"),
+            size: SZ.SI_HAO,
+            bold: false,
+            color: "000000",
+          },
+          paragraph: {
+            alignment: AlignmentType.CENTER,
+            spacing: { before: 200, after: 120, line: 360, lineRule: LineRuleType.EXACT },
+            keepNext: true,
           },
         },
-        children: coverChildren,
-      },
-      {
-        properties: {
-          page: {
-            size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
-            margin: BODY_MARGIN,
+        heading2: {
+          run: {
+            font: makeFont("黑体", "Times New Roman"),
+            size: SZ.XIAO_SI,
+            bold: false,
+            color: "000000",
+          },
+          paragraph: {
+            indent: { firstLine: 480 },
+            spacing: { before: 120, after: 60, line: 360, lineRule: LineRuleType.EXACT },
+            keepNext: true,
           },
         },
-        children: bodyChildren,
       },
-    ],
+      paragraphStyles: [
+        {
+          id: "TOC1",
+          name: "toc 1",
+          basedOn: "Normal",
+          next: "Normal",
+          quickFormat: true,
+          run: {
+            font: makeFont("仿宋", "Times New Roman"),
+            size: SZ.XIAO_SI,
+            bold: true,
+            color: "000000",
+          },
+          paragraph: {
+            spacing: { before: 80, after: 40, line: 360, lineRule: LineRuleType.EXACT },
+          },
+        },
+        {
+          id: "TOC2",
+          name: "toc 2",
+          basedOn: "Normal",
+          next: "Normal",
+          quickFormat: true,
+          run: {
+            font: makeFont("宋体", "Times New Roman"),
+            size: SZ.XIAO_SI,
+            bold: false,
+            color: "000000",
+          },
+          paragraph: {
+            indent: { left: 420 },
+            spacing: { before: 20, after: 20, line: 320, lineRule: LineRuleType.EXACT },
+          },
+        },
+      ],
+    },
+    sections,
   });
 
   const buffer = await Packer.toBuffer(doc);

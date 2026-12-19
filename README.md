@@ -33,7 +33,7 @@
     ├── clean_data.py          # 数据清洗示例脚本（按新数据集修改）
     ├── plot_style.py          # 《统计研究》13 条绘图样式封装
     ├── check_format.py        # 格式、数值位数、引文一致性自动化质检
-    └── build_docx.mjs         # Markdown → 封面 +《统计研究》版式 Word 编译脚本
+    └── build_docx.mjs         # Markdown → 摘要/目录/正文/参考文献《统计研究》版式 Word 编译脚本
 ```
 
 ## 快速开始
@@ -60,7 +60,7 @@ npm install
    # 格式与引文质检（可按课程要求调整 --max-chars 与 --max-refs，设为 0 则不限制）
    uv run --python .venv python src/check_format.py --max-chars 0
 
-   # 编译 Word 文档
+   # 编译 Word 文档（默认不含封面页；若需附加封面页可加 --with-cover）
    node src/build_docx.mjs --input paper/draft.md --output paper/final_paper.docx
    ```
 

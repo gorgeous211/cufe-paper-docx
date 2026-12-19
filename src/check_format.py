@@ -193,6 +193,15 @@ def check_draft(
 
     ref_keys: Set[Tuple[str, str]] = set()
     for idx, entry in enumerate(ref_entries, start=1):
+        num_m = re.match(r"^\[(\d+)\]\s+", entry)
+        if not num_m:
+            errors.append(
+                f"[draft.md] 第 {idx} 条参考文献缺少方括号编号 '[{idx}] '（规范要求必须带 [1] 编号）: {entry[:40]}"
+            )
+        elif int(num_m.group(1)) != idx:
+            errors.append(
+                f"[draft.md] 第 {idx} 条参考文献编号为 '[{num_m.group(1)}]'，应按顺序连续编号为 '[{idx}]'"
+            )
         parsed = parse_ref_key(entry)
         if parsed is None:
             warnings.append(f"[draft.md] 第 {idx} 条参考文献未能自动识别作者与年份: {entry[:40]}")
