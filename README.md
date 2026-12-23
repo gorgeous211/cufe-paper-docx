@@ -18,6 +18,7 @@
 │   ├── cover_template.docx    # 原始封面参考模板
 │   ├── cufe_logo.png          # 校徽素材
 │   ├── reference_style.docx   # 《统计研究》参考版式
+│   ├── example.docx           # 示例输出文档（含封面，可直接打开预览）
 │   └── style_writing.md       # 默认写作与排版细则（《统计研究》适配版）
 ├── outputs/
 │   ├── figures/               # 符合《统计研究》规范的 300 DPI 插图
@@ -60,8 +61,11 @@ npm install
    # 格式与引文质检（可按课程要求调整 --max-chars 与 --max-refs，设为 0 则不限制）
    uv run --python .venv python src/check_format.py --max-chars 0
 
-   # 编译 Word 文档（默认不含封面页；若需附加封面页可加 --with-cover）
+   # 编译 Word 文档（自动在正文前生成封面页；公式以 Word 原生公式输出）
    node src/build_docx.mjs --input paper/draft.md --output paper/final_paper.docx
+
+   # 生成示例文档（内置冒烟测试样例，含封面，输出至 docs/example.docx）
+   node src/build_docx.mjs --smoke-test --output docs/example.docx
    ```
 
 ## 复用开启新论文时的重置清单

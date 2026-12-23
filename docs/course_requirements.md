@@ -20,7 +20,7 @@
 | **字数要求** | `<如：不限字数 / 不超过 1.8 万字>` | `src/check_format.py --max-chars <0 或 18000>` |
 | **参考文献** | `<如：实引、<=30 条，中前英后>` | `src/check_format.py --max-refs <30 或 0>` |
 | **论文格式** | `<如：参考《统计研究》论文格式>` | `docs/style_writing.md`、`src/plot_style.py`、`src/build_docx.mjs` |
-| **封面要求** | `<如：使用学校统一课程论文封面，信息手填/机打>` | `docs/cover_info.yaml`（留空即生成空白下划线封面） |
+| **封面要求** | `<如：使用学校统一课程论文封面，信息手填/机打>` | `docs/cover_info.yaml`（留空即生成空白下划线封面；编译时自动输出封面） |
 | **提交形式** | `<如：电子版 PDF/DOCX + 纸质版 A4>` | 输出 `paper/final_paper.docx` |
 | **截止时间** | `<填写具体提交时间/周次>` | — |
 

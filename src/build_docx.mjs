@@ -5,8 +5,9 @@
  *   node src/build_docx.mjs --smoke-test
  *   node src/build_docx.mjs --input paper/draft.md --output paper/final_paper.docx
  *   可选参数:
- *     --with-cover   附加封面页（默认不生成封面页）
  *     --no-toc       不生成目录页（默认在英文摘要后生成目录页）
+ *     --cover <path> 指定封面信息 YAML（默认 docs/cover_info.yaml）
+ *   说明: 每次编译都会在正文前自动生成封面页（封面为模板固定输出，不提供开关）。
  */
 
 import fs from "fs";
@@ -36,6 +37,7 @@ import {
   VerticalAlign,
   WidthType,
 } from "docx";
+import { Math as DocxMath, latexToMath } from "docx/math";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,6 +105,16 @@ function readPngDimensions(buffer) {
   return { width, height, dpiX, dpiY };
 }
 
+// 将 LaTeX 公式转换为 Word 原生公式（OMML）。解析失败时回退为普通文本，避免中断构建。
+function makeMathOrText(latex, baseStyle) {
+  try {
+    return new DocxMath({ children: latexToMath(latex) });
+  } catch (err) {
+    console.warn(`公式解析失败，已回退为文本：${latex}`);
+    return new TextRun({ text: latex, ...baseStyle });
+  }
+}
+
 function parseInlineRuns(text, baseStyle) {
   const runs = [];
   const mathSplitRegex = /(\$[^$\n]+\$)/g;
@@ -110,7 +122,7 @@ function parseInlineRuns(text, baseStyle) {
   for (const seg of segments) {
     if (!seg) continue;
     if (seg.startsWith("$") && seg.endsWith("$") && seg.length > 2) {
-      runs.push(...parseLatexEquationRuns(seg.slice(1, -1), baseStyle));
+      runs.push(makeMathOrText(seg.slice(1, -1), baseStyle));
       continue;
     }
     const tokenRegex = /(\*\*\*[^*]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*)/g;
@@ -215,16 +227,23 @@ function buildCoverChildren(coverInfo, logoPath) {
     left: { style: BorderStyle.NONE, size: 0, color: "auto" },
     right: { style: BorderStyle.NONE, size: 0, color: "auto" },
   };
-  const bottomLineBorder = {
-    top: { style: BorderStyle.NONE, size: 0, color: "auto" },
-    bottom: { style: BorderStyle.SINGLE, size: 6, color: "000000" },
-    left: { style: BorderStyle.NONE, size: 0, color: "auto" },
-    right: { style: BorderStyle.NONE, size: 0, color: "auto" },
-  };
 
   const LABEL_W = 1650;
   const VALUE_W = 4400;
   const TOTAL_W = LABEL_W + VALUE_W; // 6050 DXA，居中于版心
+
+  // 封面填写区下划线：与 docs/cover_template.docx 一致，使用 31 个下划线字符，
+  // 而不是单元格底边框——文字下划线始终贴合字段文字基线，避免出现下划线下沉错位。
+  // 字段留空时输出整段下划线；已填写时在文字后补足下划线，保持各字段等宽。
+  const makeCoverFill = (val) => {
+    const str = val === undefined || val === null ? "" : String(val).trim();
+    if (!str) return "_".repeat(31);
+    const units = Array.from(str).reduce(
+      (n, ch) => n + (/[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 2 : 1),
+      0
+    );
+    return str + "_".repeat(Math.max(3, 31 - units));
+  };
 
   const makeCoverGroup = (rows) =>
     new Table({
@@ -246,6 +265,7 @@ function buildCoverChildren(coverInfo, logoPath) {
               new TableCell({
                 width: { size: LABEL_W, type: WidthType.DXA },
                 borders: noBorder,
+                margins: { top: 0, bottom: 0, left: 0, right: 0 },
                 verticalAlign: VerticalAlign.BOTTOM,
                 children: [
                   new Paragraph({
@@ -264,16 +284,17 @@ function buildCoverChildren(coverInfo, logoPath) {
               }),
               new TableCell({
                 width: { size: VALUE_W, type: WidthType.DXA },
-                borders: bottomLineBorder,
+                borders: noBorder,
+                margins: { top: 0, bottom: 0, left: 0, right: 0 },
                 verticalAlign: VerticalAlign.BOTTOM,
                 children: [
                   new Paragraph({
-                    alignment: AlignmentType.CENTER,
+                    alignment: AlignmentType.LEFT,
                     spacing: { line: 480, lineRule: LineRuleType.AUTO, before: 40, after: 40 },
                     children: [
                       new TextRun({
-                        text: val ? String(val) : "",
-                        font: makeFont("楷体", "Times New Roman"),
+                        text: makeCoverFill(val),
+                        font: makeFont("楷体", "楷体"),
                         size: SZ.SI_HAO,
                         color: "000000",
                       }),
@@ -460,7 +481,7 @@ function parseLatexEquationRuns(formulaText, baseStyle) {
   return runs.length > 0 ? runs : [new TextRun({ text: "", ...baseStyle })];
 }
 
-function makeEquationBlock(formulaText, eqNumber) {
+function makeEquationBlock(latex, eqNumber) {
   const colWidths = [900, BODY_CONTENT_WIDTH_DXA - 1800, 900]; // 900 + 6512 + 900 = 8312
   const noBorder = {
     top: { style: BorderStyle.NONE, size: 0, color: "auto" },
@@ -491,12 +512,12 @@ function makeEquationBlock(formulaText, eqNumber) {
             children: [
               new Paragraph({
                 alignment: AlignmentType.CENTER,
-                spacing: { before: 80, after: 80, line: 360, lineRule: LineRuleType.EXACT },
-                children: parseLatexEquationRuns(formulaText, {
+                spacing: { before: 80, after: 80, line: 360, lineRule: LineRuleType.AUTO },
+                children: [makeMathOrText(latex, {
                   font: makeFont("宋体", "Times New Roman"),
                   size: SZ.WU_HAO,
                   color: "000000",
-                }),
+                })],
               }),
             ],
           }),
@@ -507,7 +528,7 @@ function makeEquationBlock(formulaText, eqNumber) {
             children: [
               new Paragraph({
                 alignment: AlignmentType.RIGHT,
-                spacing: { before: 80, after: 80, line: 360, lineRule: LineRuleType.EXACT },
+                spacing: { before: 80, after: 80, line: 360, lineRule: LineRuleType.AUTO },
                 children: [
                   new TextRun({
                     text: `(${eqNumber})`,
@@ -889,7 +910,9 @@ function buildSmokeBodyChildren(includeToc = true) {
   );
 
   // 公式块（右对齐编号）
-  bodyChildren.push(makeEquationBlock("***μ*** = (1 / *n*) ***Z***ᵀ **1**", 1));
+  bodyChildren.push(
+    makeEquationBlock("\\boldsymbol{\\mu} = \\frac{1}{n}\\boldsymbol{Z}^{\\mathsf{T}}\\mathbf{1}", 1)
+  );
 
   // 其中顶格
   bodyChildren.push(
@@ -1125,7 +1148,6 @@ function compileMarkdownDraft(draftPath, includeToc = true) {
 async function main() {
   const args = process.argv.slice(2);
   const isSmokeTest = args.includes("--smoke-test");
-  const withCover = args.includes("--with-cover");
   const includeToc = !args.includes("--no-toc");
 
   const getArgVal = (flag, fallback) => {
@@ -1136,7 +1158,7 @@ async function main() {
   const coverYamlPath = getArgVal("--cover", DEFAULT_COVER_YAML);
   const inputPath = getArgVal("--input", path.join(ROOT_DIR, "paper", "draft.md"));
   const outputPath = isSmokeTest
-    ? path.join(ROOT_DIR, "paper", "_smoke_test.docx")
+    ? getArgVal("--output", path.join(ROOT_DIR, "paper", "_smoke_test.docx"))
     : getArgVal("--output", path.join(ROOT_DIR, "paper", "final_paper.docx"));
 
   const { frontChildren, bodyChildren } = isSmokeTest
@@ -1145,19 +1167,18 @@ async function main() {
 
   const sections = [];
 
-  if (withCover) {
-    const coverInfo = yaml.load(fs.readFileSync(coverYamlPath, "utf-8")) || {};
-    const coverChildren = buildCoverChildren(coverInfo, DEFAULT_LOGO_PATH);
-    sections.push({
-      properties: {
-        page: {
-          size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
-          margin: COVER_MARGIN,
-        },
+  // 封面为模板固定输出：每次编译都自动在正文前生成封面页
+  const coverInfo = yaml.load(fs.readFileSync(coverYamlPath, "utf-8")) || {};
+  const coverChildren = buildCoverChildren(coverInfo, DEFAULT_LOGO_PATH);
+  sections.push({
+    properties: {
+      page: {
+        size: { width: PAGE_WIDTH_DXA, height: PAGE_HEIGHT_DXA },
+        margin: COVER_MARGIN,
       },
-      children: coverChildren,
-    });
-  }
+    },
+    children: coverChildren,
+  });
 
   if (frontChildren.length > 0) {
     sections.push({

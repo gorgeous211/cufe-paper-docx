@@ -7,6 +7,7 @@ __pycache__/
 node_modules/
 
 # Temporary build & test artifacts
+.tmp/
 paper/_smoke_test.docx
 paper/final_paper.docx
 outputs/figures/_smoke_test.png
