@@ -75,3 +75,7 @@ npm install
 2. 清空 `data/processed/`、`outputs/tables/`、`outputs/figures/`、`outputs/metrics.json`；
 3. 替换 `data/raw/` 原始数据并重写 `src/` 下的清洗、建模与作图脚本；
 4. 重置 `paper/references.bib`，删除旧 `paper/sections/*.md`、`paper/outline.md`、`paper/draft.md`。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
